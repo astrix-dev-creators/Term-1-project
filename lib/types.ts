@@ -32,6 +32,7 @@ export interface BorrowRecord {
   due_time: string;
   returned_time: string | null;
   status: 'ACTIVE' | 'RETURNED' | 'OVERDUE';
+  reminder_sent_at?: string | null; // overdue reminder email sent
   created_at?: string;
 }
 
@@ -42,7 +43,8 @@ export const OPEN_LOAN_STATUSES = ['ACTIVE', 'OVERDUE'] as const;
 export interface PublicSlot {
   slot: number;
   umbrella_id: string;
-  availability: boolean;
+  availability: boolean;  // can be borrowed right now
+  admin_hold?: boolean;   // an admin is holding this slot
 }
 
 // Response of GET /api/me
@@ -50,6 +52,8 @@ export interface MeResponse {
   success: true;
   user: { index_no: string; username: string; email: string };
   is_dev: boolean;
+  is_admin: boolean;
+  cabinet_online: boolean | null; // null = not known yet
   slots: PublicSlot[];
   active_loan: {
     record_id: string;

@@ -13,14 +13,21 @@
  *   - 4x push buttons      GPIO 1, 2, 8, 9    (pressed while an umbrella is docked)
  *   - 4x RC522 RFID        SDA/SS 15, 16, 17, 18
  *                          shared SCK 11, MOSI 12, MISO 13, RST 14
- *   Power the servos from a separate 5 V supply (shared GND): up to 4 can move at once.
+ *   - 4x WS2812B strips    GPIO 39, 40, 41, 42 (6 LEDs each, one per slot)
+ *                          green = borrow, blue = return, red = error
+ *   Power the servos from a separate 5 V supply (shared GND). Only one servo moves at
+ *   a time; the others wait their turn (see updateServos).
+ *   Power the LED strips from 5 V too (up to ~1.5 A at full white), shared GND.
  *
  * MQTT:
  *   - Subscribe: astrix-umbrella/cabinet/command   {"action":"BORROW"|"RETURN","slot":1-4}
  *   - Publish:   astrix-umbrella/cabinet/response  (5 standard responses, QoS 0)
- *   - Publish:   astrix-umbrella/cabinet/slots     (retained: what is in each slot, so the website can sync)
+ *   - Publish:   astrix-umbrella/cabinet/slots     (retained: what is in each slot, lock state, so the website can sync)
+ *   - Publish:   astrix-umbrella/cabinet/ack       ("got it" the moment a command arrives)
+ *   - Publish:   astrix-umbrella/cabinet/status    (retained online/offline; offline is the MQTT last will)
  *
- * Libraries: PubSubClient (Nick O'Leary), ArduinoJson 7, MFRC522 (GithubCommunity)
+ * Libraries: PubSubClient (Nick O'Leary), ArduinoJson 7, MFRC522 (GithubCommunity),
+ *            Adafruit NeoPixel
  *
  * Note: servos are driven with raw LEDC on explicit channels. ESP32Servo assigns
  * channels 8 and 9 to the 3rd and 4th servo on the ESP32-S3 (which only has 0-7),
@@ -35,12 +42,15 @@
 #include <ArduinoJson.h>
 #include <SPI.h>
 #include <MFRC522.h>
+#include <Adafruit_NeoPixel.h>
 #include <esp_arduino_version.h>
 
-// ===== WiFi - type your WiFi name and password between the quotes =====
-// (do this in a copy outside the repo folder so the real values are never committed)
-const char* WIFI_SSID     = "";
-const char* WIFI_PASSWORD = "";
+// ===== WiFi - the station joins any phone hotspot with this name and password =====
+// If the hotspot drops, it keeps retrying (see keepWiFiUp), so another phone can
+// take over with the same name and password without pressing reset.
+const char* WIFI_SSID     = "astrix-umbrella";
+const char* WIFI_PASSWORD = "1234567890";
+const unsigned long WIFI_RETRY_MS = 15000; // while WiFi is down, start a new attempt this often
 
 // ===== MQTT broker =====
 // Public test broker by default. For real use, switch to a private broker
@@ -53,6 +63,10 @@ const char* MQTT_CLIENT_ID = "astrix-umbrella-esp32"; // must be unique on the b
 const char* COMMAND_TOPIC  = "astrix-umbrella/cabinet/command";  // HiveMQ -> ESP32
 const char* RESPONSE_TOPIC = "astrix-umbrella/cabinet/response"; // ESP32 -> HiveMQ
 const char* SLOTS_TOPIC    = "astrix-umbrella/cabinet/slots";    // ESP32 -> HiveMQ: what is in each slot (retained)
+const char* ACK_TOPIC      = "astrix-umbrella/cabinet/ack";      // ESP32 -> HiveMQ: "got it" for each command
+const char* STATUS_TOPIC   = "astrix-umbrella/cabinet/status";   // ESP32 -> HiveMQ: online/offline (retained)
+const char* STATUS_ONLINE  = "{\"online\":true,\"ack\":true}";
+const char* STATUS_OFFLINE = "{\"online\":false}";               // sent by the broker if the cabinet drops off
 
 WiFiClient wifiClient;
 PubSubClient mqtt(wifiClient);
@@ -91,6 +105,18 @@ MFRC522 readers[NUM_SLOTS] = {
   MFRC522(RFID_SS_PINS[3], MFRC522::UNUSED_PIN)
 };
 
+// LED strips (WS2812B), one per slot: Slot 1 -> GPIO 39 ... Slot 4 -> GPIO 42
+const int LED_PINS[NUM_SLOTS] = { 39, 40, 41, 42 };
+const int LEDS_PER_STRIP      = 6;
+const uint8_t LED_BRIGHTNESS  = 120; // 0-255; lower = less glare and current
+
+Adafruit_NeoPixel strips[NUM_SLOTS] = {
+  Adafruit_NeoPixel(LEDS_PER_STRIP, LED_PINS[0], NEO_GRB + NEO_KHZ800),
+  Adafruit_NeoPixel(LEDS_PER_STRIP, LED_PINS[1], NEO_GRB + NEO_KHZ800),
+  Adafruit_NeoPixel(LEDS_PER_STRIP, LED_PINS[2], NEO_GRB + NEO_KHZ800),
+  Adafruit_NeoPixel(LEDS_PER_STRIP, LED_PINS[3], NEO_GRB + NEO_KHZ800)
+};
+
 // Umbrella tags (Umbrella 1 belongs in Slot 1, etc.) - must match the umbrellas table
 const char* UMBRELLA_UIDS[NUM_SLOTS] = {
   "53 01 B8 CC 33 00 01", // Umbrella 1
@@ -104,16 +130,22 @@ const int NO_TAG      = -1;
 const int UNKNOWN_TAG = -2;
 
 // Timing
-const int BORROW_CHECKS           = 5;    // how many times to check if the umbrella was taken
-const int RETURN_CHECKS           = 5;    // how many times to check if the umbrella was put back
+const int BORROW_CHECKS           = 7;    // how many times to check if the umbrella was taken
+const int RETURN_CHECKS           = 7;    // how many times to check if the umbrella was put back
+// Checks with the lock fully open. After these the lock starts closing and the rest
+// run while it closes, the last one once it is shut. The result is what is in the slot
+// when it locks, so an umbrella taken or put back at the last moment still counts.
+const int OPEN_CHECKS             = 5;
 const unsigned long holdTime      = 2000; // button must stay pressed/unpressed this long before reading the tag
 const unsigned long tagScanWindow = 500;  // keep trying to read the tag for this long
 const unsigned long stepInterval  = 15;   // ms per 1 degree of servo movement
+const unsigned long errorShowTime = 10000; // red stays on this long after NOT_TAKEN / NO_UMBRELLA
 
 // Servo positions (moved 1 degree at a time by updateServos)
 int currentPosition[NUM_SLOTS];
 int targetPosition[NUM_SLOTS];
 unsigned long lastStepTime[NUM_SLOTS];
+int movingMotor = -1; // the one servo allowed to move right now, -1 = none
 
 // Outcome of a borrow/return, sent back over MQTT
 struct Result {
@@ -152,14 +184,27 @@ int tagCandidateCount[NUM_SLOTS];
 int nextTagSlot = 0;
 unsigned long lastTagPoll = 0;
 unsigned long lastSlotsPublish = 0;
+bool reportedLocked[NUM_SLOTS];          // lock state in the last report
+unsigned long unlockedSince[NUM_SLOTS];  // when each lock last opened (for the admin panel)
 
 const unsigned long buttonSettleTime = 500;   // button must be steady this long to count
 const unsigned long tagPollInterval  = 750;   // read one idle slot's tag every 0.75 s (each slot every ~3 s)
 const unsigned long slotsRefresh     = 60000; // resend the slot state at least once a minute
 
+// Light colour of each slot's strip, and how long it stays on (0 = until changed)
+const uint32_t LIGHT_OFF   = 0x000000;
+const uint32_t LIGHT_GREEN = 0x00FF00;
+const uint32_t LIGHT_BLUE  = 0x0000FF;
+const uint32_t LIGHT_RED   = 0xFF0000;
+uint32_t lightColor[NUM_SLOTS];
+unsigned long lightSince[NUM_SLOTS];
+unsigned long lightFor[NUM_SLOTS];
+
 // Command received over MQTT, run from loop() rather than inside the callback
 String pendingCommand = "";
 unsigned long lastMqttAttempt = 0;
+bool wifiDown = false;             // WiFi was lost and keepWiFiUp is trying to rejoin
+unsigned long lastWifiAttempt = 0;
 
 // ===================== Servo =====================
 
@@ -184,16 +229,30 @@ void servoWrite(int i, int angle) {
 #endif
 }
 
-// Moves each servo 1 degree toward its target every stepInterval ms,
-// so all locks can open and close at the same time
+// Moves the servos 1 degree toward their targets every stepInterval ms, one at a
+// time: two motors moving together pull the 5 V supply down and reset the ESP32.
+// A lock that needs to move waits until the moving one has arrived (about 2.7 s);
+// if several are waiting, the lowest slot goes first.
 void updateServos() {
   unsigned long now = millis();
-  for (int i = 0; i < NUM_SLOTS; i++) {
-    if (currentPosition[i] != targetPosition[i] && (now - lastStepTime[i]) >= stepInterval) {
-      currentPosition[i] += (targetPosition[i] > currentPosition[i]) ? 1 : -1;
-      servoWrite(i, currentPosition[i]);
-      lastStepTime[i] = now;
+  if (movingMotor >= 0 && currentPosition[movingMotor] == targetPosition[movingMotor]) {
+    movingMotor = -1;
+  }
+  if (movingMotor < 0) {
+    for (int i = 0; i < NUM_SLOTS; i++) {
+      if (currentPosition[i] != targetPosition[i]) {
+        movingMotor = i;
+        Serial.printf("Motor %d starting.\n", i + 1);
+        break;
+      }
     }
+    if (movingMotor < 0) return;
+  }
+  int i = movingMotor;
+  if ((now - lastStepTime[i]) >= stepInterval) {
+    currentPosition[i] += (targetPosition[i] > currentPosition[i]) ? 1 : -1;
+    servoWrite(i, currentPosition[i]);
+    lastStepTime[i] = now;
   }
 }
 
@@ -201,11 +260,39 @@ bool servoArrived(int i) {
   return currentPosition[i] == targetPosition[i];
 }
 
+// True when the lock is fully closed
+bool lockClosed(int i) {
+  return currentPosition[i] == LOCK_CLOSED && servoArrived(i);
+}
+
 bool anyServoMoving() {
   for (int i = 0; i < NUM_SLOTS; i++) {
     if (!servoArrived(i)) return true;
   }
   return false;
+}
+
+// ===================== LED strips =====================
+
+// Light one slot's strip in a colour; showFor > 0 turns it off after that many ms (0 = stays on)
+void setLight(int slot, uint32_t color, unsigned long showFor) {
+  lightSince[slot] = millis();
+  lightFor[slot] = showFor;
+  if (color == lightColor[slot]) return;
+  lightColor[slot] = color;
+  strips[slot].fill(color);
+  strips[slot].show();
+}
+
+// Turns off timed lights, and the wrong-umbrella red once its lock has closed
+void updateLights() {
+  unsigned long now = millis();
+  for (int s = 0; s < NUM_SLOTS; s++) {
+    if (lightColor[s] == LIGHT_OFF) continue;
+    bool timedOut = lightFor[s] > 0 && now - lightSince[s] >= lightFor[s];
+    bool wrongUmbrellaCleared = lightColor[s] == LIGHT_RED && lightFor[s] == 0 && lockClosed(s);
+    if (timedOut || wrongUmbrellaCleared) setLight(s, LIGHT_OFF, 0);
+  }
 }
 
 // ===================== RFID =====================
@@ -269,7 +356,7 @@ void finishJob(int slot, bool success) {
       snprintf(msg, sizeof(msg), "Umbrella taken from Slot %d. Closing the lock.", slot + 1);
       res = { true, "", msg };
     } else {
-      snprintf(msg, sizeof(msg), "Umbrella was NOT taken from Slot %d after %d checks. Closing the lock.",
+      snprintf(msg, sizeof(msg), "Umbrella was NOT taken from Slot %d after %d checks. The lock is closed.",
                slot + 1, BORROW_CHECKS);
       res = { false, "NOT_TAKEN", msg };
     }
@@ -283,14 +370,19 @@ void finishJob(int slot, bool success) {
     res = { false, "WRONG_UMBRELLA", msg };
     keepOpen = true;
   } else {
-    snprintf(msg, sizeof(msg), "No umbrella returned to Slot %d after %d checks. Closing the lock.",
+    snprintf(msg, sizeof(msg), "No umbrella returned to Slot %d after %d checks. The lock is closed.",
              slot + 1, RETURN_CHECKS);
     res = { false, "NO_UMBRELLA", msg };
   }
 
   Serial.println(msg);
 
+  // Success keeps green/blue until the lock closes; a failure turns the strip red.
+  // A wrong umbrella stays red while the slot is left unlocked.
+  if (!res.success) setLight(slot, LIGHT_RED, keepOpen ? 0 : errorShowTime);
+
   if (keepOpen) {
+    targetPosition[slot] = LOCK_OPEN; // reopen if it closed during the last checks
     job.phase = SLOT_IDLE;
   } else {
     targetPosition[slot] = LOCK_CLOSED;
@@ -316,11 +408,20 @@ void finishJob(int slot, bool success) {
 void nextCheck(int slot) {
   SlotJob &job = jobs[slot];
   int maxChecks = job.isBorrow ? BORROW_CHECKS : RETURN_CHECKS;
-  if (job.check < maxChecks) {
-    startCheck(slot, job.check + 1);
-  } else {
+
+  // Out of checks, or a wrong umbrella still there once the open checks are over:
+  // stop (finishJob leaves the slot open for a wrong umbrella)
+  if (job.check >= maxChecks || (job.wrongUmbrella && job.check >= OPEN_CHECKS)) {
     finishJob(slot, false);
+    return;
   }
+
+  // Open checks are over: start closing the lock and keep checking while it closes
+  if (job.check == OPEN_CHECKS) {
+    targetPosition[slot] = LOCK_CLOSED;
+    Serial.printf("  Slot %d: closing the lock, still checking...\n", slot + 1);
+  }
+  startCheck(slot, job.check + 1);
 }
 
 // Called with the tag result once a check's button window has passed
@@ -367,6 +468,14 @@ void updateJob(int slot) {
       return;
 
     case SLOT_CHECKING: {
+      // The last check starts only once the lock has stopped moving (closed)
+      int maxChecks = job.isBorrow ? BORROW_CHECKS : RETURN_CHECKS;
+      if (job.check == maxChecks && !servoArrived(slot)) {
+        job.windowStart = now;
+        job.stayed = true;
+        return;
+      }
+
       // Borrow: button must stay released (umbrella gone). Return: must stay pressed.
       int required = job.isBorrow ? HIGH : LOW;
       if (digitalRead(BUTTON_PINS[slot]) != required) job.stayed = false;
@@ -398,6 +507,7 @@ void updateJob(int slot) {
     case SLOT_LOCKING:
       if (servoArrived(slot)) {
         job.phase = SLOT_IDLE;
+        if (lightColor[slot] != LIGHT_RED) setLight(slot, LIGHT_OFF, 0);
         Serial.printf("Slot %d locked.\n", slot + 1);
         publishSlots(); // slot is no longer busy
       }
@@ -422,19 +532,25 @@ void setSlotState(int slot, bool docked, int umbrella) {
 void publishSlots() {
   if (!mqtt.connected()) return; // sent again on the next change or refresh
 
-  char payload[320];
+  char payload[448];
+  unsigned long now = millis();
   int n = snprintf(payload, sizeof(payload), "{\"slots\":[");
   for (int s = 0; s < NUM_SLOTS; s++) {
+    bool locked = lockClosed(s);
+    unsigned long unlockedSeconds = locked ? 0 : (now - unlockedSince[s]) / 1000;
     char umbrella[8];
     if (seen[s].umbrella >= 0) snprintf(umbrella, sizeof(umbrella), "%d", seen[s].umbrella + 1);
     else if (seen[s].umbrella == UNKNOWN_TAG) snprintf(umbrella, sizeof(umbrella), "0");
     else snprintf(umbrella, sizeof(umbrella), "null");
 
-    n += snprintf(payload + n, sizeof(payload) - n, "%s{\"slot\":%d,\"busy\":%s,\"docked\":%s,\"umbrella\":%s}",
+    n += snprintf(payload + n, sizeof(payload) - n,
+                  "%s{\"slot\":%d,\"busy\":%s,\"docked\":%s,\"umbrella\":%s,\"locked\":%s,\"unlocked_s\":%lu}",
                   s > 0 ? "," : "", s + 1,
                   jobs[s].phase != SLOT_IDLE ? "true" : "false",
                   seen[s].docked ? "true" : "false",
-                  umbrella);
+                  umbrella,
+                  locked ? "true" : "false",
+                  unlockedSeconds);
   }
   snprintf(payload + n, sizeof(payload) - n, "]}");
 
@@ -449,6 +565,16 @@ void publishSlots() {
 void watchIdleSlots() {
   unsigned long now = millis();
   bool changed = false;
+
+  // Report every lock opening/closing (the admin panel flags slots left unlocked)
+  for (int s = 0; s < NUM_SLOTS; s++) {
+    bool locked = lockClosed(s);
+    if (locked != reportedLocked[s]) {
+      reportedLocked[s] = locked;
+      if (!locked) unlockedSince[s] = now;
+      changed = true;
+    }
+  }
 
   for (int s = 0; s < NUM_SLOTS; s++) {
     if (jobs[s].phase != SLOT_IDLE) continue;
@@ -487,6 +613,7 @@ void watchIdleSlots() {
     }
   }
 
+  if (now - lastSlotsPublish >= slotsRefresh) publishStatus(); // keep "online" fresh too
   if (changed || now - lastSlotsPublish >= slotsRefresh) publishSlots();
 }
 
@@ -501,6 +628,7 @@ void startJob(int slot, bool isBorrow) {
   job.isBorrow = isBorrow;
   job.phase = SLOT_OPENING;
   targetPosition[slot] = LOCK_OPEN;
+  setLight(slot, isBorrow ? LIGHT_GREEN : LIGHT_BLUE, 0);
   Serial.printf("=== %s Slot %d === Unlocking...\n", isBorrow ? "Borrow from" : "Return to", slot + 1);
 }
 
@@ -526,16 +654,51 @@ void connectWiFi() {
   }
 }
 
+// Called from loop(): rejoins the hotspot if WiFi drops. The ESP32's own reconnect
+// handles short drops, but it can give up if the hotspot is gone for a while (or a
+// different phone takes over), so every WIFI_RETRY_MS we start a fresh attempt.
+// WiFi.begin() doesn't wait, so the slots keep working while it searches.
+void keepWiFiUp() {
+  unsigned long now = millis();
+  if (WiFi.status() == WL_CONNECTED) {
+    if (wifiDown) {
+      wifiDown = false;
+      Serial.print("WiFi connected again. IP: ");
+      Serial.println(WiFi.localIP());
+      // The old MQTT connection died with the WiFi: drop it so loop() reconnects now
+      // instead of waiting for the keep-alive to notice
+      mqtt.disconnect();
+      lastMqttAttempt = now - 5000;
+    }
+    return;
+  }
+  if (!wifiDown) {
+    wifiDown = true;
+    lastWifiAttempt = now; // give the ESP32's own reconnect the first try
+    Serial.println("WiFi lost. Reconnecting...");
+    return;
+  }
+  if (now - lastWifiAttempt >= WIFI_RETRY_MS) {
+    lastWifiAttempt = now;
+    Serial.printf("Still no WiFi. Trying \"%s\" again...\n", WIFI_SSID);
+    WiFi.disconnect();
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  }
+}
+
 void connectMqtt() {
   Serial.print("Connecting to MQTT broker... ");
-  bool connected = (strlen(MQTT_USER) > 0)
-                     ? mqtt.connect(MQTT_CLIENT_ID, MQTT_USER, MQTT_PASS)
-                     : mqtt.connect(MQTT_CLIENT_ID);
+  // The "last will": if the cabinet drops off without saying goodbye, the broker
+  // publishes STATUS_OFFLINE for it, so the website knows not to send commands
+  const char* user = strlen(MQTT_USER) > 0 ? MQTT_USER : nullptr;
+  const char* pass = strlen(MQTT_USER) > 0 ? MQTT_PASS : nullptr;
+  bool connected = mqtt.connect(MQTT_CLIENT_ID, user, pass, STATUS_TOPIC, 0, true, STATUS_OFFLINE);
   if (connected) {
     Serial.println("connected.");
     mqtt.subscribe(COMMAND_TOPIC);
     Serial.printf("Subscribed to %s\n", COMMAND_TOPIC);
-    publishSlots(); // refresh the retained slot state after (re)connecting
+    publishStatus(); // tell the website the cabinet is online
+    publishSlots();  // refresh the retained slot state after (re)connecting
   } else {
     Serial.printf("failed (state %d). Retrying in 5 seconds.\n", mqtt.state());
   }
@@ -569,13 +732,40 @@ void publishResult(const char* action, int slotNumber, const Result &res) {
   }
 }
 
-// Check the action and slot, then start the job.
+// Retained "online" message (refreshed with the slot state, in case the broker drops it)
+void publishStatus() {
+  if (mqtt.connected()) mqtt.publish(STATUS_TOPIC, STATUS_ONLINE, true);
+}
+
+// "Got it" for a command, sent the moment it arrives. accepted=false means the slot is busy.
+void publishAck(const String &action, int slotNumber, bool accepted) {
+  if (!mqtt.connected()) return;
+  char payload[128];
+  snprintf(payload, sizeof(payload), "{\"action\":\"%s\",\"slot\":%d,\"accepted\":%s%s}",
+           action.c_str(), slotNumber, accepted ? "true" : "false", accepted ? "" : ",\"reason\":\"BUSY\"");
+  mqtt.publish(ACK_TOPIC, payload);
+}
+
+// Check the action and slot, confirm the command, then start the job.
 // Invalid commands are only logged here - the response topic only carries standard responses.
 void runAction(String action, int slotNumber) {
   action.toUpperCase();
 
   if (slotNumber < 1 || slotNumber > NUM_SLOTS) {
     Serial.println("Ignored: slot must be 1, 2, 3 or 4.");
+    return;
+  }
+
+  if (action != "BORROW" && action != "RETURN" && action != "OPEN" && action != "CLOSE") {
+    Serial.println("Ignored: action must be BORROW, RETURN, OPEN, or CLOSE.");
+    return;
+  }
+
+  // A borrow/return can't start on a slot that is already busy
+  bool busy = (action == "BORROW" || action == "RETURN") && jobs[slotNumber - 1].phase != SLOT_IDLE;
+  publishAck(action, slotNumber, !busy);
+  if (busy) {
+    Serial.printf("Ignored: Slot %d is already busy.\n", slotNumber);
     return;
   }
 
@@ -592,11 +782,6 @@ void runAction(String action, int slotNumber) {
     Serial.printf("=== Developer Command: Closed Lock on Slot %d ===\n", slotNumber);
     Result res = { true, "", "Lock closed." };
     publishResult("CLOSE", slotNumber, res);
-    return;
-  }
-
-  if (action != "BORROW" && action != "RETURN") {
-    Serial.println("Ignored: action must be BORROW, RETURN, OPEN, or CLOSE.");
     return;
   }
 
@@ -642,6 +827,25 @@ void setup() {
     seen[i].umbrella = NO_TAG;
     tagCandidate[i] = NO_TAG;
     tagCandidateCount[i] = 0;
+    reportedLocked[i] = true;
+    unlockedSince[i] = 0;
+  }
+
+  // LED strips: flash green, blue, red once so the wiring can be checked, then off
+  for (int i = 0; i < NUM_SLOTS; i++) {
+    strips[i].begin();
+    strips[i].setBrightness(LED_BRIGHTNESS);
+    lightColor[i] = LIGHT_OFF;
+    lightSince[i] = 0;
+    lightFor[i] = 0;
+  }
+  const uint32_t testColors[] = { LIGHT_GREEN, LIGHT_BLUE, LIGHT_RED, LIGHT_OFF };
+  for (uint32_t color : testColors) {
+    for (int i = 0; i < NUM_SLOTS; i++) {
+      strips[i].fill(color);
+      strips[i].show();
+    }
+    delay(300);
   }
 
   // Deselect every reader before using SPI, so they don't talk over each other
@@ -668,14 +872,19 @@ void setup() {
   mqtt.setServer(MQTT_BROKER, MQTT_PORT);
   mqtt.setCallback(onMqttMessage);
   mqtt.setBufferSize(512);
-  mqtt.setKeepAlive(60);
+  mqtt.setKeepAlive(15); // loop() never waits, so a short keep-alive is safe; the broker notices a drop in ~20 s
   if (WiFi.status() == WL_CONNECTED) connectMqtt();
   lastMqttAttempt = millis();
+  wifiDown = (WiFi.status() != WL_CONNECTED);
+  lastWifiAttempt = millis();
 
   Serial.println("System Ready. Send a command over MQTT, or type b1-b4 / r1-r4 here.");
 }
 
 void loop() {
+  // Rejoin the hotspot if WiFi dropped
+  keepWiFiUp();
+
   // Keep the MQTT connection up
   if (WiFi.status() == WL_CONNECTED && !mqtt.connected() && (millis() - lastMqttAttempt) >= 5000) {
     lastMqttAttempt = millis();
@@ -706,6 +915,7 @@ void loop() {
     updateJob(s);
   }
   updateServos();
+  updateLights();
 
   // Report what is in each idle slot so the website stays in step
   watchIdleSlots();

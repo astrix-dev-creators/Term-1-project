@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useState, useEffect, useCallback, useRef } from 'react';
+import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import {
   Umbrella,
@@ -8,18 +9,22 @@ import {
   Unlock,
   CheckCircle2,
   Clock,
-  RefreshCw,
   Check,
   Wrench,
   AlertCircle,
   Info,
 } from 'lucide-react';
 import { BottomNav } from '@/components/BottomNav';
-import type { MeResponse, PublicSlot } from '@/lib/types';
+import { ContactFooter } from '@/components/ContactFooter';
+import type { MeResponse } from '@/lib/types';
 import { useViewMode } from '@/components/ViewModeContext';
+import { formatStationDueTime } from '@/lib/time';
+import { beginStationRequest, clearStationCache, isCurrentStationRequest, restoreStationUser, setStationResponse, useStationCache } from '@/lib/stationCache';
+import './dashboard.css';
 
 // The lock takes ~4 s to open (message delivery + 2.7 s servo turn); the countdown
-// starts after that. Then the cabinet gives the student 5 checks × ~2.5 s.
+// starts after that. Then the cabinet gives the student 5 checks × ~2.5 s with the
+// lock open, and checks twice more while it closes.
 const OPENING_MS = 4000;
 const TAKE_WINDOW_SECONDS = 12;
 
@@ -27,6 +32,83 @@ interface AssignedSlot {
   slot: number;
   umbrella_number: number;
   umbrella_id: string;
+}
+
+interface CabinetReply {
+  success?: boolean;
+  message?: string;
+  reason?: string;
+  slot?: number;
+  due_time?: string;
+  duration?: string;
+}
+
+// Big result card shown after a borrow (green), a return (blue) or an error (red)
+interface ActionResult {
+  tone: 'borrowed' | 'returned' | 'error';
+  title: string;
+  detail: string;
+}
+
+/**
+ * What happened and what to do next, from the server's answer
+ */
+function describeResult(kind: 'borrow' | 'return', reply: CabinetReply): ActionResult {
+  const slot = reply.slot;
+
+  if (reply.success) {
+    if (kind === 'borrow') {
+      return {
+        tone: 'borrowed',
+        title: `Umbrella ${slot} borrowed`,
+        detail: reply.due_time
+          ? `Return it to Slot ${slot} by ${formatStationDueTime(reply.due_time)}.`
+          : `Return it to Slot ${slot} within 24 hours.`,
+      };
+    }
+    return {
+      tone: 'returned',
+      title: 'Returned — your loan is closed',
+      detail: `Umbrella ${slot} is back in Slot ${slot}.${reply.duration ? ` You had it for ${reply.duration}.` : ''} Thank you!`,
+    };
+  }
+
+  if (reply.reason === 'NOT_TAKEN') {
+    return {
+      tone: 'error',
+      title: 'Umbrella not taken',
+      detail: `Slot ${slot} locked again and no loan was recorded. Tap Borrow to try again, and take the umbrella while the lock is open.`,
+    };
+  }
+  if (reply.reason === 'NO_UMBRELLA') {
+    return {
+      tone: 'error',
+      title: 'Umbrella not detected',
+      detail: `Slot ${slot} locked again and your loan is still open. Tap Return, then push the umbrella all the way into Slot ${slot}.`,
+    };
+  }
+  if (reply.reason === 'WRONG_UMBRELLA') {
+    return {
+      tone: 'error',
+      title: `Wrong umbrella in Slot ${slot}`,
+      detail: `That isn't Umbrella ${slot}. The slot is left unlocked: take that umbrella out, then tap Return again with your own umbrella.`,
+    };
+  }
+  return {
+    tone: 'error',
+    title: kind === 'borrow' ? 'Borrow failed' : 'Return failed',
+    detail: reply.message || 'The request failed. Please try again.',
+  };
+}
+
+/**
+ * Time left on a loan, or how long it is overdue, e.g. "23h 12m"
+ */
+function loanTimeLeft(dueIso: string): { overdue: boolean; text: string } {
+  const diffMs = new Date(dueIso).getTime() - Date.now();
+  const mins = Math.floor(Math.abs(diffMs) / 60000);
+  const text = mins < 60 ? `${mins} min` : `${Math.floor(mins / 60)}h ${mins % 60}m`;
+  return { overdue: diffMs < 0, text };
 }
 
 /**
@@ -37,7 +119,7 @@ interface AssignedSlot {
 async function readCabinetResponse(
   res: Response,
   onAssigned: (assigned: AssignedSlot) => void
-): Promise<{ success?: boolean; message?: string; reason?: string; slot?: number }> {
+): Promise<CabinetReply> {
   const contentType = res.headers.get('content-type') || '';
   if (!contentType.includes('application/x-ndjson') || !res.body) {
     return res.json();
@@ -67,7 +149,7 @@ async function readCabinetResponse(
   return (
     result ?? {
       success: false,
-      message: 'The connection to the station was lost before the cabinet answered. Check the dashboard in a moment.',
+      message: 'The connection to the station was lost before it answered. Check the dashboard in a moment.',
     }
   );
 }
@@ -75,28 +157,33 @@ async function readCabinetResponse(
 export default function DashboardPage() {
   const router = useRouter();
   const { isStudentMode } = useViewMode();
-  const [currentUserIndex, setCurrentUserIndex] = useState('');
-  const [currentUserName, setCurrentUserName] = useState('');
+  const station = useStationCache();
+  const currentUserName = station.me?.user.username || station.user?.username || '';
 
-  // Developer (hardware testing) access is decided by the server
-  const [isDevAccount, setIsDevAccount] = useState(false);
-
-  // Slot states from the server (no placeholder tag IDs)
-  const [slots, setSlots] = useState<PublicSlot[]>([]);
+  // The last confirmed response is visible immediately when returning to this page.
+  const isDevAccount = station.me?.is_dev ?? false;
+  const isAdmin = station.me?.is_admin ?? false;
+  const cabinetOnline = station.me?.cabinet_online ?? null;
+  const cabinetOffline = cabinetOnline === false;
+  const slots = station.me?.slots ?? [];
 
   // Active borrow state (Determines State A vs State B)
-  const [activeLoan, setActiveLoan] = useState<{
+  const [loanOverride, setActiveLoan] = useState<{
     record_id?: string;
     umbrella_id: string;
     slot: number | null;
     borrowed_time: string;
+    due_time: string;
     is_overdue?: boolean;
-  } | null>(null);
+  } | null | undefined>(undefined);
+  const activeLoan = loanOverride === undefined ? station.me?.active_loan ?? null : loanOverride;
 
   const [loading, setLoading] = useState(true);
   const [actionInProgress, setActionInProgress] = useState<'borrow' | 'return' | null>(null);
   const [unlockCountdown, setUnlockCountdown] = useState<number | null>(null);
+  const [lockClosing, setLockClosing] = useState(false); // take window over, the station is closing the lock
   const [pendingSlot, setPendingSlot] = useState<number | null>(null);
+  const [result, setResult] = useState<ActionResult | null>(null);
   const countdownRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const openingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [notification, setNotification] = useState<{
@@ -122,24 +209,26 @@ export default function DashboardPage() {
     if (errorTimerRef.current) clearTimeout(errorTimerRef.current);
   }, [screenGlow]);
 
-  // Show the cached name instantly while the server confirms the session
+  const dismissResult = useCallback(() => {
+    setResult(null);
+    if (screenGlow === 'red') setScreenGlow(null);
+    if (errorTimerRef.current) clearTimeout(errorTimerRef.current);
+  }, [screenGlow]);
+
+  // The login response supplies the name, even before the first station fetch.
   useEffect(() => {
-    try {
-      const raw = localStorage.getItem('astrix_user');
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        setCurrentUserIndex((parsed.index_no || '').toUpperCase());
-        setCurrentUserName(parsed.username || 'Student');
-      }
-    } catch {}
+    restoreStationUser();
   }, []);
 
   // Fetch profile, slots and active loan from the server (session cookie)
   const refreshStationData = useCallback(async () => {
+    const request = beginStationRequest();
     try {
       const res = await fetch('/api/me', { cache: 'no-store' });
+      if (!isCurrentStationRequest(request)) return;
 
       if (res.status === 401) {
+        clearStationCache();
         localStorage.removeItem('astrix_user');
         sessionStorage.clear();
         router.replace('/login?notice=session_expired');
@@ -148,12 +237,8 @@ export default function DashboardPage() {
 
       const json: MeResponse = await res.json();
       if (!res.ok || !json.success) return;
-
-      setCurrentUserIndex(json.user.index_no);
-      setCurrentUserName(json.user.username || 'Student');
-      setIsDevAccount(json.is_dev);
-      setSlots(json.slots);
-      setActiveLoan(json.active_loan);
+      setStationResponse(json, request);
+      setActiveLoan(undefined);
     } catch (err: any) {
       console.warn('Station refresh note:', err.message);
     } finally {
@@ -186,12 +271,16 @@ export default function DashboardPage() {
   const availableSlotsList = slots.filter((s) => s.availability);
   const nextAvailableSlot = availableSlotsList.length > 0 ? availableSlotsList[0] : null;
 
-  // Format elapsed time for State B ("Since when")
+  // Time left on the student's loan (refreshed with the station data every 5 s)
+  const loanTime = activeLoan ? loanTimeLeft(activeLoan.due_time) : null;
+  const loanOverdue = Boolean(activeLoan?.is_overdue || loanTime?.overdue);
+
+  // How long ago the loan started, e.g. "12 mins ago"
   const getElapsedDuration = (isoString?: string) => {
-    if (!isoString) return 'Just now';
+    if (!isoString) return 'just now';
     const diffMs = Date.now() - new Date(isoString).getTime();
     const mins = Math.floor(diffMs / 60000);
-    if (mins < 1) return 'Just now';
+    if (mins < 1) return 'just now';
     if (mins < 60) return `${mins} min${mins === 1 ? '' : 's'} ago`;
     const hours = Math.floor(mins / 60);
     const remMins = mins % 60;
@@ -205,8 +294,12 @@ export default function DashboardPage() {
       setUnlockCountdown(remaining);
       countdownRef.current = setInterval(() => {
         remaining -= 1;
-        if (remaining > 0) setUnlockCountdown(remaining);
-        else stopCountdown();
+        if (remaining > 0) {
+          setUnlockCountdown(remaining);
+        } else {
+          stopCountdown();
+          setLockClosing(true);
+        }
       }, 1000);
     }, OPENING_MS);
   };
@@ -221,6 +314,8 @@ export default function DashboardPage() {
     body: Record<string, unknown>
   ) => {
     if (errorTimerRef.current) clearTimeout(errorTimerRef.current);
+    setResult(null);
+    setLockClosing(false);
     setActionInProgress(kind);
     setScreenGlow(kind === 'borrow' ? 'green' : 'blue');
     setPendingSlot(kind === 'borrow' ? null : slotHint);
@@ -247,24 +342,21 @@ export default function DashboardPage() {
         startTakeCountdown();
       });
 
-      if (json.success) {
-        setScreenGlow(null);
-        setNotification({ type: 'success', text: `✅ ${json.message}` });
-      } else if (json.reason === 'WRONG_UMBRELLA') {
-        triggerErrorGlow();
-        setNotification({
-          type: 'error',
-          text: `❌ Wrong umbrella in Slot #${json.slot}. The slot is left unlocked — take it out and return your own umbrella.`,
-        });
-      } else {
-        triggerErrorGlow();
-        setNotification({ type: 'error', text: `⚠️ ${json.message || 'The request failed. Please try again.'}` });
-      }
+      if (json.success) setScreenGlow(null);
+      else triggerErrorGlow();
+      setNotification(null);
+      setResult(describeResult(kind, json));
     } catch {
       triggerErrorGlow();
-      setNotification({ type: 'error', text: 'Could not connect to the station. Please check your connection.' });
+      setNotification(null);
+      setResult({
+        tone: 'error',
+        title: 'Could not reach the station',
+        detail: 'Please check your connection and try again.',
+      });
     } finally {
       stopCountdown();
+      setLockClosing(false);
       setPendingSlot(null);
       setActionInProgress(null);
       refreshStationData();
@@ -279,7 +371,7 @@ export default function DashboardPage() {
     setDevSlotBusy((prev) => ({ ...prev, [slot]: 'borrow' }));
     setNotification({
       type: 'info',
-      text: `🔓 [Slot #${slot}] Sending Borrow command to cabinet…`,
+      text: `🔓 [Slot #${slot}] Sending Borrow command to station…`,
     });
 
     try {
@@ -309,7 +401,7 @@ export default function DashboardPage() {
     setDevSlotBusy((prev) => ({ ...prev, [slot]: 'return' }));
     setNotification({
       type: 'info',
-      text: `🔒 [Slot #${slot}] Sending Return command to cabinet…`,
+      text: `🔒 [Slot #${slot}] Sending Return command to station…`,
     });
 
     try {
@@ -369,7 +461,11 @@ export default function DashboardPage() {
   const handleBorrow = async () => {
     if (!nextAvailableSlot) {
       triggerErrorGlow();
-      setNotification({ type: 'error', text: 'No umbrellas currently available at this station.' });
+      setResult({
+        tone: 'error',
+        title: 'No umbrellas available',
+        detail: 'All umbrellas are in use right now. Please check back soon.',
+      });
       return;
     }
     await runCabinetAction('borrow', nextAvailableSlot.slot, {});
@@ -391,17 +487,37 @@ export default function DashboardPage() {
       // Switch to State B
       const slot1 = slots[0];
       if (!slot1) return;
+      const borrowedAt = Date.now() - 24 * 60 * 1000; // 24 mins ago
       setActiveLoan({
         umbrella_id: slot1.umbrella_id,
         slot: slot1.slot,
-        borrowed_time: new Date(Date.now() - 24 * 60 * 1000).toISOString(), // 24 mins ago
+        borrowed_time: new Date(borrowedAt).toISOString(),
+        due_time: new Date(borrowedAt + 24 * 60 * 60 * 1000).toISOString(),
       });
       setNotification({ type: 'info', text: 'Switched to State B (Returning View).' });
     }
   };
 
+  const slotTiles = slots.map((s) => {
+    const isMine = actionInProgress === 'borrow' && pendingSlot === s.slot;
+    const isSelected = activeLoan?.slot === s.slot || (actionInProgress === 'borrow' ? isMine : nextAvailableSlot?.slot === s.slot);
+    return (
+      <div
+        key={s.slot}
+        className={`astrix-slot ${s.availability ? 'ready' : 'out'} ${isSelected ? 'selected' : ''}`}
+        aria-label={`Slot ${s.slot}: ${isMine ? 'assigned to you' : activeLoan?.slot === s.slot ? 'your loan' : s.availability ? 'ready' : s.admin_hold ? 'on hold' : 'out'}`}
+      >
+        <span className="astrix-slot-number">#{s.slot}</span>
+        <span className="astrix-slot-icon"><Umbrella aria-hidden="true" /></span>
+        <span className="astrix-slot-state">
+          {isMine || activeLoan?.slot === s.slot ? 'Yours' : s.availability ? 'Ready' : s.admin_hold ? 'Held' : 'Out'}
+        </span>
+      </div>
+    );
+  });
+
   return (
-    <div className="flex-1 flex flex-col justify-between bg-slate-50 select-none overflow-y-auto relative">
+    <div className="astrix-dashboard flex-1 flex flex-col bg-white select-none overflow-y-auto relative">
       {/* ============================================================================== */}
       {/* DYNAMIC SCREEN GLOW AURA (Green on Borrow, Blue on Return, Red on Error)       */}
       {/* ============================================================================== */}
@@ -456,43 +572,71 @@ export default function DashboardPage() {
         </div>
       )}
 
-      {/* Top Header & Station Info */}
-      <div className="p-5 space-y-3">
-        {/* Top Badges & Dev State Switcher */}
-        <div className="flex items-center justify-between">
-          <span className="text-xs font-semibold text-slate-500">
-            Station 01 • Katubedda
-          </span>
-
-          {/* Interactive State Toggle (Visible in Dev Mode) */}
+      <header className="astrix-masthead">
+        <div className="astrix-masthead-inner">
+          <div className="astrix-topline">
+            <svg className="astrix-umbrella-mark" viewBox="0 0 300 220" fill="none" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+              <g stroke="currentColor" strokeWidth="6" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M75 130c5-42 42-70 86-79 51-11 98 3 117 35" />
+                <path d="M75 130c15-14 31-18 51-11 17-14 34-17 51-10 15-15 31-19 50-12 14-16 32-19 51-11" />
+                <path d="M161 51c-17 17-27 40-35 68M161 51c26 10 49 26 66 46" />
+                <path d="m155 27 6 24 31 130c4 19 31 26 34 7" />
+              </g>
+            </svg>
+          </div>
+          <h1>Smart Umbrella<br />Station</h1>
+          <p>Welcome back, <strong>{currentUserName || 'Student'}</strong></p>
+          {isAdmin && (
+            <Link href="/admin" className="astrix-admin-link">Open admin panel</Link>
+          )}
           {!isStudentMode && (
-            <button
-              type="button"
-              onClick={toggleDemoState}
-              className="text-[10px] font-bold px-2.5 py-1 rounded-full bg-slate-200/80 hover:bg-sky-100 text-slate-700 hover:text-sky-700 transition border border-slate-300/60"
-              title="Toggle between State A and State B"
-            >
+            <button type="button" onClick={toggleDemoState} className="astrix-demo-toggle">
               Switch to {activeLoan ? 'State A' : 'State B'}
             </button>
           )}
         </div>
+      </header>
 
-        {/* User Welcome */}
-        <div className="flex items-center justify-between pt-1">
-          <div>
-            <h1 className="text-xl font-black text-slate-900 tracking-tight">Smart Umbrella Station</h1>
-            <p className="text-xs text-slate-500">
-              Welcome, <span className="font-bold text-slate-700">{currentUserName}</span> ({currentUserIndex})
-            </p>
+      <main className="astrix-sheet space-y-4" aria-busy={loading}>
+        {/* Station Offline Banner */}
+        {cabinetOffline && (
+          <div className="p-3.5 rounded-2xl text-xs bg-slate-800 text-white border border-slate-700 shadow-sm" role="status">
+            <p className="font-bold">The umbrella station is offline</p>
+            <p className="text-slate-300 mt-0.5">Borrowing and returning are paused until it reconnects. This page updates by itself.</p>
           </div>
-          <button
-            onClick={refreshStationData}
-            className="p-2 rounded-xl bg-white border border-slate-200 text-slate-500 hover:text-sky-600 shadow-sm transition active:scale-95"
-            title="Refresh status"
+        )}
+
+        {/* Result of the last borrow/return: green = borrowed, blue = returned, red = error */}
+        {result && (
+          <div
+            role="status"
+            aria-live="polite"
+            className={`p-5 rounded-3xl text-white shadow-lg space-y-4 bg-gradient-to-br animate-in fade-in slide-in-from-top-1 ${
+              result.tone === 'borrowed'
+                ? 'from-emerald-500 to-emerald-600 shadow-emerald-500/30'
+                : result.tone === 'returned'
+                ? 'from-sky-500 to-sky-600 shadow-sky-500/30'
+                : 'from-rose-500 to-rose-600 shadow-rose-500/30'
+            }`}
           >
-            <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
-          </button>
-        </div>
+            <div className="flex items-start space-x-3">
+              <div className="w-11 h-11 rounded-2xl bg-white/20 flex items-center justify-center shrink-0">
+                {result.tone === 'error' ? <AlertCircle className="w-6 h-6" /> : <CheckCircle2 className="w-6 h-6" />}
+              </div>
+              <div className="space-y-1">
+                <p className="text-xl font-black leading-tight">{result.title}</p>
+                <p className="text-sm leading-relaxed text-white/90">{result.detail}</p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={dismissResult}
+              className="w-full py-2.5 rounded-xl bg-white/20 hover:bg-white/30 text-sm font-bold transition"
+            >
+              OK
+            </button>
+          </div>
+        )}
 
         {/* Notifications & Hardware Feedback */}
         {notification && (
@@ -564,7 +708,7 @@ export default function DashboardPage() {
               </div>
 
               <div className="space-y-1">
-                <p className="text-xs text-purple-200 font-medium">Cabinet Hardware Control</p>
+                <p className="text-xs text-purple-200 font-medium">Station Hardware Control</p>
                 <div className="text-2xl font-black tracking-tight flex items-center gap-2">
                   <span>ESP32 Diagnostics</span>
                   <span className="text-[11px] px-2 py-0.5 rounded-md bg-emerald-400 text-emerald-950 font-bold">
@@ -582,7 +726,7 @@ export default function DashboardPage() {
             <div className="bg-white p-4 rounded-3xl border border-slate-200/80 shadow-sm space-y-3">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-bold uppercase tracking-wider text-slate-500">
-                  Cabinet Slots (1 - 4) Hardware Controls
+                  Station Slots (1 - 4) Hardware Controls
                 </span>
                 <span className="text-[11px] font-mono text-purple-600 font-bold">
                   QoS 0 • Live
@@ -610,7 +754,7 @@ export default function DashboardPage() {
                             : 'bg-slate-200 text-slate-600'
                         }`}
                       >
-                        {s.availability ? 'Docked' : 'Empty'}
+                        {s.admin_hold ? 'Held' : s.availability ? 'Docked' : 'Empty'}
                       </span>
                     </div>
 
@@ -717,7 +861,11 @@ export default function DashboardPage() {
                       Take Umbrella {pendingSlot}, only from this slot
                     </p>
                     <p className="text-xs text-slate-500">
-                      {unlockCountdown !== null ? `${unlockCountdown}s left to take it` : 'The lock is opening…'}
+                      {unlockCountdown !== null
+                        ? `${unlockCountdown}s left to take it`
+                        : lockClosing
+                        ? 'The lock is closing. Checking whether you took it…'
+                        : 'The lock is opening…'}
                     </p>
                   </>
                 ) : (
@@ -727,116 +875,68 @@ export default function DashboardPage() {
             )}
 
             {/* State Banner */}
-            <div className="bg-gradient-to-br from-sky-600 to-sky-700 text-white p-5 rounded-3xl shadow-lg shadow-sky-600/20 space-y-3 relative overflow-hidden">
+            <section className="astrix-availability-card" aria-label="Umbrella availability">
               <div className="flex items-center justify-between">
-                <span className="text-[10px] uppercase font-bold tracking-wider px-2.5 py-1 rounded-full bg-white/20 text-white backdrop-blur-sm">
-                  State A: Ready to Borrow
+                <span className="astrix-status-pill">
+                  {nextAvailableSlot ? 'Ready to borrow' : 'All umbrellas out'}
                 </span>
-                <span className="text-xs text-sky-100 font-mono">
-                  {availableSlotsList.length} of 4 Available
+                <span className="astrix-availability-count">
+                  {availableSlotsList.length} of {slots.length || 4} available
                 </span>
               </div>
 
               {/* Ready Slot Display */}
-              <div className="space-y-1">
-                <p className="text-xs text-sky-100 font-medium">Next Ready Umbrella</p>
-                <div className="flex items-baseline space-x-2">
-                  <span className="text-2xl font-black tracking-tight">Available slot:</span>
-                  <span className="text-3xl font-black text-amber-300 font-mono">
-                    {nextAvailableSlot ? `Slot ${nextAvailableSlot.slot}` : 'None'}
-                  </span>
-                </div>
-              </div>
-
-              <p className="text-xs text-sky-100/90 leading-relaxed">
-                {nextAvailableSlot
-                  ? `Umbrella tag (${nextAvailableSlot.umbrella_id}) is docked. Tap "Borrow" below to open the lock.`
-                  : 'All umbrellas are currently in use. Please check back soon.'}
+              <p className="astrix-card-overline">Next ready umbrella</p>
+              <p className="astrix-slot-callout">
+                {nextAvailableSlot ? 'Available at ' : ''}
+                <strong>{nextAvailableSlot ? `Slot ${nextAvailableSlot.slot}` : 'No slot available'}</strong>
               </p>
-            </div>
+
+              <p className="astrix-card-detail">
+                {nextAvailableSlot
+                  ? 'An umbrella is docked and ready. Tap Borrow to open the lock.'
+                  : 'All umbrellas are currently in use. Please check back soon.'}
+                {nextAvailableSlot && <span className="astrix-tag-detail">Umbrella tag: {nextAvailableSlot.umbrella_id}</span>}
+              </p>
+            </section>
 
             {/* 4-Slot Visual Matrix */}
-            <div className="bg-white p-4 rounded-3xl border border-slate-200/80 shadow-sm space-y-2.5">
-              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400 block">
-                Physical Slots (1 - 4)
-              </span>
+            <section className="astrix-slots-section" aria-label="Physical umbrella slots">
+              <h2 className="astrix-section-label">Physical slots (1–4)</h2>
 
-              <div className="grid grid-cols-4 gap-2">
-                {slots.map((s) => {
-                  // While borrowing, highlight the slot the server gave this student
-                  const isMine = actionInProgress === 'borrow' && pendingSlot === s.slot;
-                  const isReady = actionInProgress === 'borrow' ? isMine : nextAvailableSlot?.slot === s.slot;
-                  return (
-                    <div
-                      key={s.slot}
-                      className={`p-2.5 rounded-2xl text-center border transition flex flex-col items-center justify-between space-y-1 ${
-                        isReady
-                          ? 'bg-amber-50 border-amber-300 shadow-sm ring-2 ring-amber-400/30'
-                          : s.availability
-                          ? 'bg-emerald-50/60 border-emerald-200'
-                          : 'bg-slate-50 border-slate-200 text-slate-400'
-                      }`}
-                    >
-                      <span className="text-[10px] font-bold text-slate-500 font-mono">
-                        #{s.slot}
-                      </span>
-                      <div
-                        className={`w-8 h-8 rounded-xl flex items-center justify-center ${
-                          s.availability ? 'bg-emerald-500 text-white' : 'bg-slate-200 text-slate-400'
-                        }`}
-                      >
-                        <Umbrella className="w-4 h-4" />
-                      </div>
-                      <span
-                        className={`text-[9px] font-bold uppercase tracking-tight ${
-                          s.availability ? 'text-emerald-700' : 'text-slate-400'
-                        }`}
-                      >
-                        {isMine ? 'Yours' : s.availability ? 'Ready' : 'Out'}
-                      </span>
-                    </div>
-                  );
-                })}
+              <div className="astrix-slots-grid">
+                {slotTiles}
               </div>
-            </div>
+            </section>
           </div>
         ) : (
           /* ============================================================================ */
           /* STATE B: "WHEN RETURNING" (User has an active loan)                           */
           /* ============================================================================ */
           <div className="space-y-4">
-            {/* State Banner */}
-            <div className="bg-gradient-to-br from-amber-500 to-amber-600 text-white p-5 rounded-3xl shadow-lg shadow-amber-500/20 space-y-3 relative overflow-hidden">
-              <div className="flex items-center justify-between">
-                <span className="text-[10px] uppercase font-bold tracking-wider px-2.5 py-1 rounded-full bg-white/20 text-white backdrop-blur-sm">
-                  State B: Active Loan
-                </span>
-                <span className="text-xs text-amber-100 font-mono flex items-center space-x-1">
-                  <Clock className="w-3.5 h-3.5" />
-                  <span>{activeLoan.is_overdue ? 'Overdue — please return' : '24h Due Window'}</span>
+            <section className={`astrix-availability-card ${loanOverdue ? 'astrix-overdue-card' : ''}`} aria-label="Your active umbrella loan">
+              <div className="flex items-center justify-between gap-2">
+                <span className="astrix-status-pill">Umbrella on loan</span>
+                <span className="astrix-availability-count flex items-center gap-1">
+                  <Clock className="w-3.5 h-3.5" aria-hidden="true" />
+                  {loanOverdue ? 'Overdue' : 'Within 24 hours'}
                 </span>
               </div>
-
-              {/* Borrowed Umbrella ID */}
-              <div className="space-y-1">
-                <p className="text-xs text-amber-100 font-medium">Borrowed Umbrella ID</p>
-                <div className="text-2xl font-black font-mono tracking-wider">
-                  {activeLoan.umbrella_id}
-                </div>
+              <p className="astrix-card-overline">Your borrowed umbrella</p>
+              <p className="astrix-slot-callout">Return to <strong>Slot {activeLoan.slot ?? '?'}</strong></p>
+              <div className="astrix-loan-timing">
+                <div><span>Due back</span><strong>{formatStationDueTime(activeLoan.due_time)}</strong></div>
+                <div><span>{loanTime?.overdue ? 'Overdue by' : 'Time left'}</span><strong>{loanTime?.text}</strong></div>
               </div>
-
-              {/* Since When Elapsed Timer */}
-              <div className="p-3 rounded-2xl bg-black/15 backdrop-blur-sm flex items-center justify-between text-xs">
-                <span className="text-amber-100">Since when:</span>
-                <span className="font-bold text-white font-mono bg-white/20 px-2.5 py-0.5 rounded-lg">
-                  {getElapsedDuration(activeLoan.borrowed_time)}
-                </span>
-              </div>
-
-              <p className="text-xs text-amber-100/90 leading-relaxed">
-                You have an active umbrella loan. Return it to Slot #{activeLoan.slot ?? '?'} by tapping &quot;Return&quot; below. Each umbrella goes back to its own slot.
+              <p className="astrix-card-detail">
+                Borrowed {getElapsedDuration(activeLoan.borrowed_time)}. At the station, tap Return and put the umbrella back in Slot {activeLoan.slot ?? '?'}.
+                <span className="astrix-tag-detail">Umbrella tag: {activeLoan.umbrella_id}</span>
               </p>
-            </div>
+            </section>
+            <section className="astrix-slots-section" aria-label="Physical umbrella slots">
+              <h2 className="astrix-section-label">Physical slots (1–4)</h2>
+              <div className="astrix-slots-grid">{slotTiles}</div>
+            </section>
           </div>
         )}
 
@@ -844,19 +944,13 @@ export default function DashboardPage() {
         {/* CORE DUAL BUTTONS (Standard Student Borrow vs Return Matrix)                   */}
         {/* ============================================================================== */}
         {!isDevAccount && (
-          <div className="pt-2 space-y-2.5">
+          <div className="astrix-actions">
             {/* 1. Borrow Button */}
             <button
               type="button"
               onClick={() => handleBorrow()}
-              disabled={Boolean(activeLoan) || !nextAvailableSlot || actionInProgress !== null || unlockCountdown !== null}
-              className={`w-full py-4 px-4 rounded-2xl font-black text-sm tracking-wide flex items-center justify-center space-x-2 transition shadow-md ${
-                unlockCountdown !== null
-                  ? 'bg-amber-500 text-white shadow-amber-500/30 animate-pulse cursor-wait'
-                  : !activeLoan && nextAvailableSlot
-                  ? 'bg-sky-600 hover:bg-sky-700 text-white shadow-sky-600/30 active:scale-[0.99] cursor-pointer'
-                  : 'bg-slate-200 text-slate-400 shadow-none cursor-not-allowed border border-slate-300/40'
-              }`}
+              disabled={Boolean(activeLoan) || !nextAvailableSlot || actionInProgress !== null || unlockCountdown !== null || cabinetOffline}
+              className={`astrix-action astrix-action-primary ${unlockCountdown !== null ? 'astrix-action-waiting' : ''}`}
             >
               {unlockCountdown !== null ? (
                 <>
@@ -882,19 +976,15 @@ export default function DashboardPage() {
             <button
               type="button"
               onClick={handleReturn}
-              disabled={!activeLoan || actionInProgress !== null}
-              className={`w-full py-4 px-4 rounded-2xl font-black text-sm tracking-wide flex items-center justify-center space-x-2 transition shadow-md ${
-                activeLoan
-                  ? 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-emerald-600/30 active:scale-[0.99] cursor-pointer'
-                  : 'bg-slate-200 text-slate-400 shadow-none cursor-not-allowed border border-slate-300/40'
-              }`}
+              disabled={!activeLoan || actionInProgress !== null || cabinetOffline}
+              className="astrix-action astrix-action-secondary"
             >
               {actionInProgress === 'return' ? (
                 <div className="w-5 h-5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
               ) : activeLoan ? (
                 <>
                   <Check className="w-4 h-4" />
-                  <span>Return Umbrella ({activeLoan.umbrella_id})</span>
+                  <span>Return Umbrella {activeLoan.slot ?? ''}</span>
                 </>
               ) : (
                 <>
@@ -905,7 +995,9 @@ export default function DashboardPage() {
             </button>
           </div>
         )}
-      </div>
+
+        <ContactFooter className="mt-6 pb-1" />
+      </main>
 
       {/* Persistent Bottom Nav */}
       <BottomNav />

@@ -55,18 +55,25 @@ For the existing live database, run [`supabase/migrations/20261025_lockdown.sql`
 | Case | Response |
 | :--- | :--- |
 | Borrow success | `{"action":"BORROW","slot":X,"status":"SUCCESS","message":"Umbrella taken from Slot X. Closing the lock."}` |
-| Borrow fail | `{"action":"BORROW","slot":X,"status":"FAIL","reason":"NOT_TAKEN","message":"Umbrella was NOT taken from Slot X after 5 checks. Closing the lock."}` |
+| Borrow fail | `{"action":"BORROW","slot":X,"status":"FAIL","reason":"NOT_TAKEN","message":"Umbrella was NOT taken from Slot X after 7 checks. The lock is closed."}` |
 | Return success | `{"action":"RETURN","slot":X,"status":"SUCCESS","message":"Umbrella X returned to Slot X. Closing the lock."}` |
-| Return fail | `{"action":"RETURN","slot":X,"status":"FAIL","reason":"NO_UMBRELLA","message":"No umbrella returned to Slot X after 5 checks. Closing the lock."}` |
+| Return fail | `{"action":"RETURN","slot":X,"status":"FAIL","reason":"NO_UMBRELLA","message":"No umbrella returned to Slot X after 7 checks. The lock is closed."}` |
 | Wrong umbrella | `{"action":"RETURN","slot":X,"status":"FAIL","reason":"WRONG_UMBRELLA","message":"Wrong umbrella in Slot X. Leaving the slot UNLOCKED - take it out and return Umbrella X."}` |
 
 * **Slot state** (cabinet ➔ server): `astrix-umbrella/cabinet/slots`, **retained**. Sent whenever what is in a slot changes, and at least once a minute:
   `{"slots":[{"slot":1,"busy":false,"docked":true,"umbrella":1}, ...]}` (`umbrella` = number read on that slot's reader, `0` = unknown tag, `null` = no tag).
   `lib/cabinet-sync.ts` reads it (after `/api/me`, at most every 15 s) and fixes the database: if a slot's own umbrella is back while the database says it is out, the open loan is closed (e.g. a return done at the cabinet with `r1`). If a free slot is empty at the cabinet, the slot is marked out. Busy slots and loans younger than 60 s are left alone. A slot held by a borrow (`availability = true` with `borrowed_user` set) is only touched once it has looked the same for more than 60 s, longer than any real borrow: if its umbrella is still docked the hold is released (e.g. Borrow pressed while the cabinet was offline), and if the slot is empty the loan is recorded for the student who held it (the cabinet opened it but its answer was lost).
 
+* **"Got it"** (cabinet ➔ server): `astrix-umbrella/cabinet/ack`, sent the moment a command arrives: `{"action":"BORROW","slot":1,"accepted":true}` (`accepted:false` with `"reason":"BUSY"` if that slot is busy).
+* **Online/offline** (cabinet ➔ server): `astrix-umbrella/cabinet/status`, **retained**. `{"online":true,"ack":true}` when the cabinet connects (refreshed every minute); `{"online":false}` is its MQTT last will, published by the broker about 20 s after the cabinet drops off.
+  The server won't send a command while the status says offline, and if no "got it" arrives within 6 s it treats the cabinet as offline and frees the slot instead of holding it. The dashboard shows "The umbrella cabinet is offline" and pauses Borrow/Return. With older firmware (no status message) the server behaves as before.
+
 > ⚠️ On the public broker anyone can publish to these topics. Before real use, move to a private broker (e.g. HiveMQ Cloud free tier) and allow only the cabinet to publish responses and only the server to publish commands. Set `HIVEMQ_*` in Vercel and `MQTT_USER`/`MQTT_PASS` in the firmware.
 
 ---
+
+## 🛡️ Admin panel
+`/admin`, for accounts in `ADMIN_INDEXES` (default `ADMIN-ASTRIX`). Live overview, alerts, slots, loans, users and an activity log. See [`docs/ADMIN_PANEL.md`](docs/ADMIN_PANEL.md). Needs [`supabase/migrations/20261026_admin_panel.sql`](supabase/migrations/20261026_admin_panel.sql) run once.
 
 ## 💻 Running locally
 
@@ -82,6 +89,7 @@ npm run typecheck
 | `NEXT_PUBLIC_SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY` | Database (server only) |
 | `AUTH_SECRET` | Signs session cookies and signup tokens (≥ 32 random characters) |
 | `DEV_INDEXES` | Index numbers that get the hardware testing console, e.g. `DEV001` |
+| `ADMIN_INDEXES` | Index numbers with the admin panel (default `ADMIN-ASTRIX`) |
 | `HIVEMQ_BROKER_URL`, `HIVEMQ_USERNAME`, `HIVEMQ_PASSWORD` | MQTT broker (optional; public broker if empty) |
 | `GMAIL_USER`, `GMAIL_APP_PASSWORD` or `RESEND_API_KEY` | Email delivery |
 

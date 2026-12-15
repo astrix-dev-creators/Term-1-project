@@ -1,13 +1,17 @@
 import { NextResponse } from 'next/server';
 import { supabaseAdmin } from '@/lib/supabase';
-import { cabinetErrorMessage, runCabinetCommand } from '@/lib/mqtt';
+import { cabinetErrorMessage, runCabinetCommand, cabinetErrorStatus, getCachedCabinetOnline } from '@/lib/mqtt';
 import { sendBorrowReceiptEmail } from '@/lib/email';
 import { getSessionIndex } from '@/lib/session';
 import { isDevIndex } from '@/lib/dev';
 import { findOpenLoan } from '@/lib/loans';
+import { countRecentActivity, logActivity, raiseAlert } from '@/lib/events';
 
 // The cabinet takes up to ~20 s to report the result, so allow the route to wait
 export const maxDuration = 60;
+
+const BORROW_IN_PROGRESS_MESSAGE =
+  'You already have a borrow in progress. Please wait for it to finish (or contact the station team if a slot opened for you).';
 
 /**
  * Borrow: claim a free slot, tell the phone which slot it got, send BORROW to the
@@ -39,10 +43,13 @@ export async function POST(request: Request) {
       }
 
       const result = await runCabinetCommand('BORROW', slot);
+      await logActivity('DEV_BORROW', `Developer ${indexNo} tested BORROW on Slot ${slot}: ${result.ok ? result.response.status : result.error}`, {
+        slot, index_no: indexNo, actor: indexNo,
+      });
       if (!result.ok) {
         return NextResponse.json(
           { success: false, message: cabinetErrorMessage(result.error, 'BORROW'), slot },
-          { status: result.error === 'TIMEOUT' ? 504 : 502 }
+          { status: cabinetErrorStatus(result.error) }
         );
       }
       return NextResponse.json({
@@ -65,14 +72,46 @@ export async function POST(request: Request) {
       );
     }
 
-    // Claim the first free slot with one conditional update, so two students
-    // borrowing at the same moment can never be sent to the same slot
-    const { data: freeSlots, error: freeError } = await supabaseAdmin
+    // A borrow of theirs is already in progress (or held after the cabinet never
+    // answered): don't let a second request open another slot at the same time
+    const { data: heldByMe, error: heldError } = await supabaseAdmin
       .from('umbrellas')
       .select('slot')
       .eq('availability', true)
+      .eq('borrowed_user', indexNo)
+      .limit(1);
+
+    if (heldError) {
+      console.error('❌ [API/Borrow] Held-slot lookup error:', heldError.message);
+      return NextResponse.json({ success: false, message: 'Could not check the station. Please try again.' }, { status: 500 });
+    }
+
+    if (heldByMe && heldByMe.length > 0) {
+      return NextResponse.json(
+        { success: false, message: BORROW_IN_PROGRESS_MESSAGE },
+        { status: 409 }
+      );
+    }
+
+    // Known to be offline: say so straight away, without reserving a slot
+    if (getCachedCabinetOnline() === false) {
+      return NextResponse.json(
+        { success: false, message: cabinetErrorMessage('OFFLINE', 'BORROW') },
+        { status: 503 }
+      );
+    }
+
+    // Claim the first free slot with one conditional update, so two students
+    // borrowing at the same moment can never be sent to the same slot.
+    // Slots an admin is holding are skipped (filtered here rather than in the
+    // query, so borrowing still works before the admin_hold column exists).
+    const { data: freeRows, error: freeError } = await supabaseAdmin
+      .from('umbrellas')
+      .select('*')
+      .eq('availability', true)
       .is('borrowed_user', null)
       .order('slot', { ascending: true });
+    const freeSlots = (freeRows || []).filter((s) => s.admin_hold !== true);
 
     if (freeError) {
       console.error('❌ [API/Borrow] Slot lookup error:', freeError.message);
@@ -80,17 +119,55 @@ export async function POST(request: Request) {
     }
 
     let claimed: { slot: number; umbrella_id: string } | null = null;
-    for (const { slot } of freeSlots || []) {
-      const { data: rows } = await supabaseAdmin
+    for (const { slot } of freeSlots) {
+      const { data: rows, error: claimError } = await supabaseAdmin
         .from('umbrellas')
         .update({ borrowed_user: indexNo })
         .eq('slot', slot)
         .eq('availability', true)
         .is('borrowed_user', null)
         .select('slot, umbrella_id');
+
+      // 23505 = unique violation from one_held_slot_per_student: another request
+      // from this student claimed a slot a moment ago (two taps / two tabs)
+      if (claimError?.code === '23505') {
+        return NextResponse.json(
+          { success: false, message: BORROW_IN_PROGRESS_MESSAGE },
+          { status: 409 }
+        );
+      }
+      if (claimError) {
+        console.error('❌ [API/Borrow] Slot claim error:', claimError.message);
+        continue;
+      }
       if (rows && rows.length > 0) {
         claimed = rows[0];
         break;
+      }
+    }
+
+    // Belt and braces (also covers a database without the unique index): if this
+    // student now holds more than one slot, another request won the race. Give
+    // this slot back and stop, so only one slot ever opens.
+    if (claimed) {
+      const { data: myHolds } = await supabaseAdmin
+        .from('umbrellas')
+        .select('slot')
+        .eq('availability', true)
+        .eq('borrowed_user', indexNo)
+        .order('slot', { ascending: true });
+
+      if (myHolds && myHolds.length > 1 && myHolds[0].slot !== claimed.slot) {
+        await supabaseAdmin
+          .from('umbrellas')
+          .update({ borrowed_user: null })
+          .eq('slot', claimed.slot)
+          .eq('availability', true)
+          .eq('borrowed_user', indexNo);
+        return NextResponse.json(
+          { success: false, message: BORROW_IN_PROGRESS_MESSAGE },
+          { status: 409 }
+        );
       }
     }
 
@@ -149,6 +226,9 @@ export async function POST(request: Request) {
     });
   } catch (error: any) {
     console.error('❌ [API/Borrow] Error:', error);
+    await raiseAlert('SERVER_ERROR', 'critical', `Borrow failed with a server error: ${error?.message || error}`, {
+      actor: 'system', dedupeKey: 'route:borrow',
+    });
     return NextResponse.json({ success: false, message: 'Borrow request failed. Please try again.' }, { status: 500 });
   }
 }
@@ -177,17 +257,31 @@ async function completeBorrow(
       // Keep the slot held (not offered to anyone) until staff check it, instead of
       // freeing it and risking an umbrella leaving with no loan.
       console.error(
-        `❌ [API/Borrow] No cabinet response for slot ${claimed.slot} (student ${indexNo}). Slot kept held — check the cabinet and clear umbrellas.borrowed_user by hand.`
+        `❌ [API/Borrow] No station response for slot ${claimed.slot} (student ${indexNo}). Slot kept held — check the station and clear umbrellas.borrowed_user by hand.`
       );
+      await raiseAlert('CABINET_NO_RESPONSE', 'warning', `The station confirmed ${indexNo}'s borrow from Slot ${claimed.slot} but never sent the result. The slot is held until someone checks it.`, {
+        slot: claimed.slot, index_no: indexNo, actor: 'cabinet', dedupeKey: `slot:${claimed.slot}`,
+      });
     } else {
       await releaseClaim();
     }
+    await logActivity('BORROW_FAILED', `${indexNo}'s borrow from Slot ${claimed.slot} failed: ${result.error}`, {
+      slot: claimed.slot, index_no: indexNo, actor: indexNo,
+    });
     return { success: false, message: cabinetErrorMessage(result.error, 'BORROW'), slot: claimed.slot };
   }
 
   // Case 2: the umbrella was not taken — free the slot again
   if (result.response.status !== 'SUCCESS') {
     await releaseClaim();
+    await logActivity('BORROW_NOT_TAKEN', `${indexNo} did not take Umbrella ${claimed.slot} from Slot ${claimed.slot}`, {
+      slot: claimed.slot, index_no: indexNo, actor: indexNo,
+    });
+    if ((await countRecentActivity('BORROW_NOT_TAKEN', indexNo, 60 * 60 * 1000)) >= 3) {
+      await raiseAlert('REPEATED_NOT_TAKEN', 'warning', `${indexNo} has opened a slot 3 or more times in the last hour without taking the umbrella.`, {
+        index_no: indexNo, actor: indexNo, dedupeKey: `idx:${indexNo}`,
+      });
+    }
     return {
       success: false,
       message: result.response.message,
@@ -200,11 +294,6 @@ async function completeBorrow(
   const now = new Date();
   const dueTime = new Date(now.getTime() + 24 * 60 * 60 * 1000); // 24h window
 
-  await supabaseAdmin
-    .from('umbrellas')
-    .update({ availability: false, borrowed_user: indexNo })
-    .eq('slot', claimed.slot);
-
   const { error: insertError } = await supabaseAdmin.from('borrow_records').insert({
     umbrella_id: claimed.umbrella_id,
     index_no: indexNo,
@@ -213,9 +302,22 @@ async function completeBorrow(
     due_time: dueTime.toISOString(),
   });
 
+  // The umbrella has physically left either way, so the slot is out
+  await supabaseAdmin
+    .from('umbrellas')
+    .update({ availability: false, borrowed_user: indexNo })
+    .eq('slot', claimed.slot);
+
   if (insertError) {
     console.error('❌ [API/Borrow] Loan insert error:', insertError.message);
+    await raiseAlert('LOAN_NOT_RECORDED', 'critical', `${indexNo} took Umbrella ${claimed.slot} but the loan could not be saved: ${insertError.message}`, {
+      slot: claimed.slot, index_no: indexNo, actor: 'system',
+    });
   }
+
+  await logActivity('BORROW', `${indexNo} borrowed Umbrella ${claimed.slot} from Slot ${claimed.slot}`, {
+    slot: claimed.slot, index_no: indexNo, actor: indexNo,
+  });
 
   // Borrow receipt email
   try {
@@ -225,7 +327,7 @@ async function completeBorrow(
       .eq('index_no', indexNo)
       .maybeSingle();
     if (user?.email) {
-      await sendBorrowReceiptEmail(user.email, user.username || 'Student', claimed.slot, claimed.umbrella_id, dueTime);
+      await sendBorrowReceiptEmail(user.email, user.username || 'Student', claimed.slot, claimed.umbrella_id, now, dueTime);
     }
   } catch (e) {
     console.warn('⚠️ [API/Borrow] Receipt email warning:', e);
